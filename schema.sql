@@ -87,4 +87,64 @@ CREATE TABLE IF NOT EXISTS editions (
     payload TEXT NOT NULL
 );
 
+
+CREATE TABLE IF NOT EXISTS pairing_permits (
+    id INTEGER PRIMARY KEY,
+    permit TEXT NOT NULL UNIQUE,
+    round TEXT NOT NULL,
+    desk TEXT NOT NULL CHECK (desk IN ('A', 'B')),
+    edition INTEGER NOT NULL,
+    sentence INTEGER NOT NULL,
+    note_ids TEXT NOT NULL,
+    words TEXT NOT NULL,
+    manual TEXT NOT NULL,
+    section TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    file TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS pairing_permits_round ON pairing_permits(round, desk, id);
+
+CREATE TABLE IF NOT EXISTS pairing_receipts (
+    permit TEXT PRIMARY KEY REFERENCES pairing_permits(permit),
+    round TEXT NOT NULL,
+    desk TEXT NOT NULL,
+    edition INTEGER NOT NULL,
+    disposition TEXT NOT NULL CHECK (disposition IN ('handed', 'void')),
+    body TEXT NOT NULL,
+    received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS pairing_receipts_round ON pairing_receipts(round, desk);
+
+CREATE TABLE IF NOT EXISTS pairing_pairs (
+    round TEXT PRIMARY KEY,
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS desk_permits (
+    permit TEXT PRIMARY KEY,
+    round TEXT NOT NULL,
+    desk TEXT NOT NULL CHECK (desk IN ('A', 'B')),
+    edition INTEGER NOT NULL,
+    sentence INTEGER NOT NULL,
+    note_ids TEXT NOT NULL,
+    words TEXT NOT NULL,
+    manual TEXT NOT NULL,
+    section TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    file TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS desk_permits_round ON desk_permits(round, desk);
+
+CREATE TABLE IF NOT EXISTS desk_receipts (
+    permit TEXT PRIMARY KEY REFERENCES desk_permits(permit),
+    round TEXT NOT NULL,
+    desk TEXT NOT NULL,
+    edition INTEGER NOT NULL,
+    disposition TEXT NOT NULL CHECK (disposition IN ('handed', 'void')),
+    body TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS desk_receipts_round ON desk_receipts(round, desk);
+
 COMMIT;

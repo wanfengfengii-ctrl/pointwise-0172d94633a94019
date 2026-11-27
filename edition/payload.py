@@ -23,10 +23,17 @@ def encode_payload(payload: SealedPayload) -> str:
     return json.dumps(asdict(payload), ensure_ascii=False)
 
 
-def decode_payload(data: str) -> SealedPayload:
-    payload = json.loads(data)
+def payload_to_data(payload: SealedPayload) -> dict:
+    return json.loads(encode_payload(payload))
+
+
+def payload_from_data(data: dict) -> SealedPayload:
     return SealedPayload(
-        payload['proof_id'], SectionKey(**payload['key']),
-        tuple(Sentence(**value) for value in payload['sentences']),
-        tuple(PlacedAnnotation.from_data(value) for value in payload['placed']),
+        data['proof_id'], SectionKey(**data['key']),
+        tuple(Sentence(**value) for value in data['sentences']),
+        tuple(PlacedAnnotation.from_data(value) for value in data['placed']),
     )
+
+
+def decode_payload(data: str) -> SealedPayload:
+    return payload_from_data(json.loads(data))

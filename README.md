@@ -30,11 +30,26 @@ python3 -B -m proof.pages serve --db workshop.sqlite3 --port 8000
 
 签样要求当前开样、非空正文且无待定位原单。签样保存当时的句序、补注顺序和出处。同一签样号经取件或打印入口均读取同一固定内容。Python 调用方可用 `proof.compose` 打开结构化校样，并用 `edition.readback.read_sealed_edition` 读取结构化印样。`revision.commit` 提供数据库初始化与连接入口。`schema.sql` 初始化 SQLite 表，`samples/workshop.json` 提供确定性样例。
 
+## 领读轮
+
+双桌领读的办理约定见 `PAIR-READING.md`。签发台首页的「进入领读轮」打开 `GET /pairing`；各轮入口为 `GET /pairing/{round}`、`GET /pairing/{round}/preview`、`POST /pairing/{round}/issue`、`POST /pairing/{round}/receipt` 与 `POST /pairing/{round}/pair`。桌端用另一库、另一端口启动，并以 `--desk` 标明本桌：
+
+```sh
+python3 -B -m proof.pages serve --db A.sqlite3 --port 8001 --desk A
+python3 -B -m proof.pages serve --db B.sqlite3 --port 8002 --desk B
+```
+
+桌端入口为 `GET /desk/{round}`、`POST /desk/{round}/receive`、`POST /desk/{round}/hand` 与 `POST /desk/{round}/void`，并可查阅固定纸样与回件。许可和回件都可作为 UTF-8 JSON 文件下载与重投。
+
 ## 回归和演示
 
 ```sh
 python3 -B check_project.py
 python3 -B workshop_demo.py
+python3 -B pair_fixture.py demo
+python3 -B pair_verify.py
 ```
 
 控制台提供 `check_project.py`，运行 `tests` 的完整 unittest 套件。开发者也可直接用 `python3 -B -m unittest discover -s tests -t .`。回归和演示各自使用临时数据库及本机随机空闲端口。演示从 A、B、C、D 的中文样例开始，实际提交两笔校改并签样，随后撤回换句，核对待定位原单、D 后的补注和不变的旧印样。
+
+`pair_fixture.py demo` 用固定印样实际办理三个领读轮及迟回件情形，`pair_verify.py` 先跑该双桌核验再跑原回归，任一失败都以非零状态退出。

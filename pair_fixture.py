@@ -1,27 +1,41 @@
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import closing
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Thread
 
 from draft.sample import initialize_sample
 from proof.pages import WorkshopHTTPServer
-from revision.commit import connect_database, initialize_database
-from tests.http_fixture import Browser, QuietHandler
+from revision.commit import connect_database
+from tests.http_fixture import station
 
 
-@contextmanager
-def station(database, server_factory=WorkshopHTTPServer):
-    initialize_database(database)
-    with server_factory(("127.0.0.1", 0), database, QuietHandler) as server:
-        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
-        worker.start()
-        try:
-            yield Browser(f"http://127.0.0.1:{server.server_port}")
-        finally:
-            server.shutdown()
-            worker.join()
+class Lab:
+    """签发台、甲桌、乙桌各用本地库的完整办理环境。"""
+
+    def __init__(self, directory):
+        self.paths = lab_paths(directory)
+        self._stack = None
+        self.issuer = None
+
+    def __enter__(self):
+        from contextlib import ExitStack
+        self._stack = ExitStack()
+        self.issuer = self._stack.enter_context(station(self.paths["issuer"]))
+        self.sample = seed(self.paths["issuer"], browser=self.issuer)
+        self.A = self._stack.enter_context(station(self.paths["A"], desk="A"))
+        self.B = self._stack.enter_context(station(self.paths["B"], desk="B"))
+        return self
+
+    def __exit__(self, *details):
+        self._stack.close()
+
+    def reopen_desk(self, name):
+        """在签发台停机后重新打开某一桌的库。"""
+        return station(self.paths[name], desk=name)
+
+    def reopen_issuer(self):
+        return station(self.paths["issuer"])
 
 
 def lab_paths(directory):
@@ -83,11 +97,15 @@ def make_sample(browser):
             "gap_note": near, "other_note": other}
 
 
-def seed(database):
-    with station(database) as browser:
-        with closing(connect_database(database)) as conn:
-            initialize_sample(conn)
-        return make_sample(browser)
+def seed(database, browser=None):
+    if browser is None:
+        with station(database) as open_browser:
+            with closing(connect_database(database)) as conn:
+                initialize_sample(conn)
+            return make_sample(open_browser)
+    with closing(connect_database(database)) as conn:
+        initialize_sample(conn)
+    return make_sample(browser)
 
 
 def main():
@@ -95,13 +113,17 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     populate = commands.add_parser("seed", help="给新建的签发台库录入两份固定印样")
     populate.add_argument("database", type=Path)
-    commands.add_parser("demo", help="从校样台签存并核对两份固定印样")
+    commands.add_parser("demo", help="实际办理甲乙两桌领读轮并核验放行与拒发")
     serve = commands.add_parser("serve", help="打开带领读样例的校样台")
     serve.add_argument("host", choices=["127.0.0.1"])
     serve.add_argument("port", type=int)
     args = parser.parse_args()
     if args.command == "seed":
         print(json.dumps(seed(args.database), ensure_ascii=False))
+        return
+    if args.command == "demo":
+        from pairing.flow import demonstrate
+        demonstrate()
         return
     with TemporaryDirectory(prefix="paired-reading-") as directory:
         database = lab_paths(directory)["issuer"]

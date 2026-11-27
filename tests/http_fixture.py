@@ -1,4 +1,4 @@
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from http.cookiejar import CookieJar
@@ -28,6 +28,7 @@ class BrowserForm:
     action: str
     hidden: dict[str, str] = field(default_factory=dict)
     options: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+    method: str = 'post'
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,12 @@ class Page(HTMLParser):
         self.sentences = []
         self.notes = []
         self.pending = []
+        self.papers = []
+        self.pair_papers = []
+        self.downloads = []
+        self.files = {}
+        self.paired = None
+        self.reading = None
         self.proof = None
         self.receipt = None
         self._form = None
@@ -63,7 +70,7 @@ class Page(HTMLParser):
     def handle_starttag(self, tag, attrs):
         data = dict(attrs)
         if tag == 'form' and 'id' in data:
-            self._form = BrowserForm(data['action'])
+            self._form = BrowserForm(data['action'], method=data.get('method', 'get'))
             self.forms[data['id']] = self._form
         elif tag == 'input' and self._form is not None and data.get('type') == 'hidden':
             self._form.hidden[data['name']] = data['value']
@@ -76,12 +83,22 @@ class Page(HTMLParser):
             self.proof = int(data['data-proof'])
         elif tag == 'p' and data.get('id') == 'receipt':
             self.receipt = (data['data-result'], int(data['data-number']))
+        elif tag == 'p' and data.get('id') == 'paired':
+            self.paired = data.get('data-round')
+        elif tag == 'span' and 'data-reading' in data:
+            self.reading = data['data-reading']
+        elif tag == 'li' and 'data-pair-desk' in data:
+            self.pair_papers.append(Entry('', data))
+        elif tag == 'li' and 'data-permit' in data:
+            self.papers.append(Entry('', data))
         elif tag == 'p' and 'data-sentence' in data:
             self._capture = (tag, self.sentences, data, [])
         elif tag == 'span' and 'data-annotation' in data:
             self._capture = (tag, self.notes, data, [])
         elif tag == 'span' and 'data-pending' in data:
             self._capture = (tag, self.pending, data, [])
+        elif tag == 'pre' and 'data-file' in data:
+            self._capture = (tag, None, data, [])
 
     def handle_data(self, data):
         if self._capture is not None:
@@ -92,6 +109,8 @@ class Page(HTMLParser):
             _, output, attrs, text = self._capture
             if tag == 'option':
                 output.append((attrs['value'], ''.join(text)))
+            elif tag == 'pre':
+                self.files[attrs['data-file']] = ''.join(text)
             else:
                 output.append(Entry(''.join(text), attrs))
             self._capture = None
@@ -117,6 +136,12 @@ class Page(HTMLParser):
 
     def sentence(self, position):
         return self.forms['annotate'].options['choice'][2 * position - 1][0]
+
+    def permit_file(self):
+        return self.files['permit']
+
+    def receipt_file(self):
+        return self.files['receipt']
 
 
 class Browser:
@@ -149,6 +174,19 @@ class Browser:
 class QuietHandler(WorkshopRequestHandler):
     def log_request(self, code='-', size='-'):
         pass
+
+
+@contextmanager
+def station(database, server_factory=WorkshopHTTPServer, desk=None):
+    initialize_database(database)
+    with server_factory(("127.0.0.1", 0), database, QuietHandler, desk=desk) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        worker.start()
+        try:
+            yield Browser(f"http://127.0.0.1:{server.server_port}")
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 class Workshop:

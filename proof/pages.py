@@ -17,45 +17,16 @@ from proof.forms import (
     parse_editorial_form, render_annotation_form, render_control_form, render_intake_form,
     render_relocation_form, render_replace_form,
 )
+from proof.layout import document as _document
+from pairing import desk as pairing_desk
+from pairing import issuer as pairing_issuer
+from pairing import pages as pairing_pages
+from pairing.rules import PairingConflict, parse_desk, parse_note_ids
 from review.intake import submit_annotation
 from review.relocate import relocate_annotation
 from revision.commit import connect_database, initialize_database
 from revision.replace import replace_sentences
 from revision.withdraw import withdraw_replacement
-
-
-_STYLE = '''
-:root { color-scheme: light; font-family: system-ui, sans-serif; color: #172f2c; background: #f4f5ee; }
-body { max-width: 56rem; margin: 2rem auto; padding: 0 1rem; line-height: 1.65; }
-main { background: #fff; border: 1px solid #ccd9cd; border-radius: .75rem; padding: clamp(1rem, 4vw, 2.5rem); }
-a { color: #225746; text-underline-offset: .18em; }
-h1, h2 { line-height: 1.25; }
-nav a { margin-inline-end: 1rem; }
-form { margin: .75rem 0; padding: .75rem; border: 1px solid #d1ded4; border-radius: .4rem; }
-label { display: block; margin: .4rem 0; }
-input, select, textarea, button { font: inherit; box-sizing: border-box; }
-input, select, textarea { display: block; width: 100%; max-width: 100%; padding: .3rem; }
-button { cursor: pointer; background: #235848; color: #fff; border: 0; border-radius: .25rem; padding: .4rem .9rem; }
-.reading { list-style: none; padding: 0; }
-.reading > li { border-block-end: 1px solid #e1e8dd; padding: .45rem 0; }
-.line-number { color: #346153; margin-inline-end: .7rem; }
-p.sentence { display: inline; font-size: 1.15rem; white-space: pre-wrap; overflow-wrap: anywhere; }
-.origin { display: block; font-size: .88rem; color: #34524a; overflow-wrap: anywhere; }
-.gap-label { margin: 0; color: #34524a; }
-.annotations { margin-block: .25rem; }
-.annotations span:first-child, [data-pending] { white-space: pre-wrap; overflow-wrap: anywhere; }
-#receipt { padding: .5rem .75rem; background: #e4f2e6; border-inline-start: .25rem solid #346153; }
-@media print { :root { background: #fff; } main { border: 0; padding: 0; } .screen { display: none; } li { break-inside: avoid; } }
-'''
-
-
-def _document(title: str, content: str) -> str:
-    return (
-        '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
-        '<meta name="viewport" content="width=device-width,initial-scale=1">'
-        f'<title>{escape(title)}</title><style>{_STYLE}</style></head>'
-        f'<body><main>{content}</main></body></html>'
-    )
 
 
 def _receipt(result: str, number: int, label: str) -> str:
@@ -123,7 +94,10 @@ def _render_home(conn: sqlite3.Connection) -> str:
         for key in list_sections(conn)
     )
     sections = '<ul>' + links + '</ul>' if links else '<p>还没有登记的章节。</p>'
-    return _document('易读手册校样台', '<h1>易读手册校样台</h1>' + sections + '<h2>导入分节初稿</h2>' + render_intake_form())
+    pairing = '<p><a href="/pairing">进入领读轮</a></p>'
+    return _document(
+        '易读手册校样台', '<h1>易读手册校样台</h1>' + pairing + sections
+        + '<h2>导入分节初稿</h2>' + render_intake_form())
 
 
 def _number(text: str) -> int:
@@ -153,22 +127,29 @@ class WorkshopRequestHandler(BaseHTTPRequestHandler):
 
     def _handle(self, dispatch):
         try:
-            path = urlsplit(self.path).path
+            split = urlsplit(self.path)
+            path = split.path
             parts = path.strip('/').split('/') if path.strip('/') else []
             with closing(connect_database(self.server.database)) as conn:
-                status, result = dispatch(conn, parts)
+                outcome = dispatch(conn, parts, split.query)
+            status, result = outcome[0], outcome[1]
+            content_type = outcome[2] if len(outcome) > 2 else 'text/html; charset=utf-8'
         except NotFound as error:
             status, result = 404, self._error_page(str(error))
+            content_type = 'text/html; charset=utf-8'
         except Conflict as error:
             status, result = 409, self._error_page(str(error))
+            content_type = 'text/html; charset=utf-8'
         except ValueError as error:
             status, result = 400, self._error_page(str(error))
+            content_type = 'text/html; charset=utf-8'
         except sqlite3.Error as error:
             self.log_error('database request failed: %s', error.__class__.__name__)
             status, result = 500, self._error_page('数据库未能办理该请求，请重试。')
+            content_type = 'text/html; charset=utf-8'
         body = result.encode('utf-8')
         self.send_response(status)
-        self.send_header('Content-Type', 'text/html; charset=utf-8')
+        self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
         self.end_headers()
@@ -177,9 +158,13 @@ class WorkshopRequestHandler(BaseHTTPRequestHandler):
     def _error_page(self, message):
         return _document('办理失败', f'<h1>办理失败</h1><p>{escape(message)}</p><a href="/">返回手册各节</a>')
 
-    def _get(self, conn, parts):
+    def _get(self, conn, parts, query):
         if not parts:
             return 200, _render_home(conn)
+        if parts[0] == 'pairing':
+            return self._get_pairing(conn, parts, query)
+        if parts[0] == 'desk':
+            return self._get_desk(conn, parts)
         if len(parts) == 3 and parts[0] == 'sections':
             return 200, _render_proof(open_current_proof(conn, SectionKey(*parts[1:])))
         if len(parts) == 2 and parts[0] == 'proofs':
@@ -189,21 +174,57 @@ class WorkshopRequestHandler(BaseHTTPRequestHandler):
             return 200, _document('领读印样', render_print_view(edition, print_page=len(parts) == 3))
         raise NotFound('找不到该页面')
 
+    def _get_pairing(self, conn, parts, query):
+        if len(parts) == 1:
+            rounds = [row['round'] for row in conn.execute(
+                'SELECT DISTINCT round FROM pairing_permits ORDER BY round')]
+            return 200, pairing_pages.render_pairing_index(rounds)
+        if len(parts) == 2:
+            return 200, pairing_pages.render_round(conn, parts[1])
+        if len(parts) == 3 and parts[2] == 'preview':
+            return 200, pairing_pages.render_preview(conn, parts[1], query)
+        if len(parts) == 4 and parts[2] == 'permits':
+            paper = pairing_issuer.find_paper(conn, parts[1], parts[3])
+            return 200, pairing_pages.render_permit_file(paper), 'application/json; charset=utf-8'
+        raise NotFound('找不到该页面')
+
+    def _get_desk(self, conn, parts):
+        if self.server.desk is None:
+            raise NotFound('签发台不办理桌端交纸')
+        if len(parts) == 2:
+            return 200, pairing_pages.render_desk(conn, parts[1], self.server.desk)
+        if len(parts) == 3 and parts[2] == 'paper':
+            raise NotFound('找不到该页面')
+        if len(parts) == 4 and parts[2] == 'permits':
+            return 200, pairing_pages.render_desk_paper(conn, parts[1], self.server.desk, parts[3])
+        if len(parts) == 4 and parts[2] == 'receipts':
+            return 200, pairing_pages.render_desk_receipt(
+                conn, parts[1], self.server.desk, parts[3]), 'application/json; charset=utf-8'
+        raise NotFound('找不到该页面')
+
     def _read_form(self, fields):
         if self.headers.get_content_type() != 'application/x-www-form-urlencoded':
             raise ValueError('请提交网页表单')
         length = int(self.headers.get('Content-Length', '0'))
-        if not 0 < length <= 256 * 1024:
+        if not 0 <= length <= 256 * 1024:
             raise ValueError('表单大小无效')
+        if length == 0:
+            if fields:
+                raise ValueError('表单字段缺失、重复或无法识别')
+            return {}
         return parse_editorial_form(self.rfile.read(length), fields)
 
-    def _post(self, conn, parts):
+    def _post(self, conn, parts, query):
         if parts == ['sections']:
             data = self._read_form(('manual', 'section', 'text'))
             key = SectionKey(data['manual'], data['section'])
             section = import_section(conn, key, data['text'].splitlines())
             receipt = _receipt('imported', section.id, '初稿节已建立。')
             return 201, _render_proof(open_current_proof(conn, key), receipt)
+        if parts and parts[0] == 'pairing':
+            return self._post_pairing(conn, parts)
+        if parts and parts[0] == 'desk':
+            return self._post_desk(conn, parts)
         if len(parts) != 4 or parts[0] != 'sections' or parts[3] not in _FIELDS:
             raise NotFound('找不到该操作')
         key = SectionKey(*parts[1:3])
@@ -230,10 +251,57 @@ class WorkshopRequestHandler(BaseHTTPRequestHandler):
             receipt = _receipt('sealed', number, f'已签存。<a href="/editions/{number}">领取印样 {number}</a>')
         return status, _render_proof(open_current_proof(conn, key), receipt)
 
+    def _post_pairing(self, conn, parts):
+        if len(parts) != 3 or parts[0] != 'pairing':
+            raise NotFound('找不到该操作')
+        round, action = parts[1], parts[2]
+        if action == 'issue':
+            data = self._read_form(('desk', 'edition', 'sentence', 'notes'))
+            desk = parse_desk(data['desk'])
+            edition = _number(data['edition'])
+            sentence = _number(data['sentence'])
+            notes = parse_note_ids(data['notes'])
+            try:
+                paper = pairing_issuer.issue_permit(conn, round, desk, edition, sentence, notes)
+            except PairingConflict as error:
+                return 409, pairing_pages.render_conflict(round, error.papers, str(error))
+            return 201, pairing_pages.render_issue_result(round, paper)
+        if action == 'receipt':
+            data = self._read_form(('packet',))
+            result = pairing_issuer.receive_receipt(conn, round, data['packet'])
+            return 201, pairing_pages.render_issuer_receipt(round, result)
+        if action == 'pair':
+            data = self._read_form(())
+            try:
+                pair = pairing_issuer.pair_round(conn, round)
+            except PairingConflict as error:
+                return 409, pairing_pages.render_conflict(round, error.papers, str(error))
+            return 200, pairing_pages.render_pair_success(round, pair)
+        raise NotFound('找不到该操作')
+
+    def _post_desk(self, conn, parts):
+        if self.server.desk is None:
+            raise NotFound('签发台不办理桌端交纸')
+        if len(parts) < 3 or parts[0] != 'desk':
+            raise NotFound('找不到该操作')
+        round, action = parts[1], parts[2]
+        if action == 'receive' and len(parts) == 3:
+            data = self._read_form(('packet',))
+            paper = pairing_desk.receive_permit(
+                conn, round, self.server.desk, data['packet'])
+            return 201, pairing_pages.render_desk_received(round, paper)
+        if action in ('hand', 'void') and len(parts) == 3:
+            data = self._read_form(('permit',))
+            receipt = pairing_desk.apply_disposition(
+                conn, round, self.server.desk, data['permit'], 'handed' if action == 'hand' else 'void')
+            return 201, pairing_pages.render_desk_disposition(round, receipt)
+        raise NotFound('找不到该操作')
+
 
 class WorkshopHTTPServer(ThreadingHTTPServer):
-    def __init__(self, address, database: str | Path, handler=WorkshopRequestHandler):
+    def __init__(self, address, database: str | Path, handler=WorkshopRequestHandler, desk: str | None = None):
         self.database = database
+        self.desk = desk
         super().__init__(address, handler)
 
 
@@ -245,6 +313,8 @@ def main(argv=None) -> None:
     serve = commands.add_parser('serve', help='运行本机网页服务')
     serve.add_argument('--db', type=Path, default=Path('workshop.sqlite3'))
     serve.add_argument('--port', type=int, default=8000)
+    serve.add_argument('--desk', choices=['A', 'B'], default=None,
+                       help='桌端库时指定本桌，以只办理本桌交纸与作废')
     args = parser.parse_args(argv)
     initialize_database(args.db)
     if args.command == 'init':
@@ -252,7 +322,7 @@ def main(argv=None) -> None:
             created = initialize_sample(conn)
         print(f'已补齐 {len(created)} 个样例节')
         return
-    with WorkshopHTTPServer(('127.0.0.1', args.port), args.db) as server:
+    with WorkshopHTTPServer(('127.0.0.1', args.port), args.db, desk=args.desk) as server:
         print(f'校样台 http://127.0.0.1:{server.server_port}/', flush=True)
         try:
             server.serve_forever()
